@@ -39,8 +39,9 @@ For layout, see `.agents/architecture.md`; for generated code,
   runtime, which the desktop webview and the Wails `server` build (used by the
   browser e2e suite) provide. In a plain browser the GUI cannot reach a daemon.
 - **Daemon calls:** the webview never calls the daemon. `WailsTransport` sends
-  every call through the `DaemonProxy` bindings and receives streams as Wails
-  events; `FmeClientService` stays the only user of it.
+  unary calls through the `DaemonProxy` bindings and each server stream over its
+  own Wails stream (`fme-daemon-stream`); `FmeClientService` stays the only user
+  of it.
 - **Imports:** use the path aliases in `tsconfig.json` (`@app/`, `@services/`,
   `@state/`, `@classes/`, `@containers/`, `@primitives/`, `@modals/`, `@gen/`,
   `@wailsApp/`). Do not use `@connect/` or `@fme/`; they point at folders that
