@@ -3,7 +3,7 @@ import type { DescMessage, DescMethodStreaming, DescMethodUnary } from '@bufbuil
 import { base64Decode, base64Encode } from '@bufbuild/protobuf/wire';
 import { Code, ConnectError } from '@connectrpc/connect';
 import type { StreamResponse, Transport, UnaryResponse } from '@connectrpc/connect';
-import { DaemonProxyPort, StreamEventPayload } from '@services/wails/daemon-proxy';
+import { DaemonProxyPort, DaemonStreamFrame, DaemonStreamSocket } from '@services/wails/daemon-proxy';
 
 /** Where a WailsTransport sends its calls. */
 export interface WailsTransportTarget {
@@ -17,8 +17,9 @@ export interface WailsTransportTarget {
  * the webview. It supports unary and server-streaming calls; client and bidirectional streaming are
  * unimplemented. The connection to the proxy is opened on first use and released by close().
  *
- * Stream messages arrive as Wails events. Callbacks that consume them run outside the Angular zone,
- * so callers that touch Angular state re-enter the zone themselves, as they did with the web transport.
+ * Each server stream is its own Wails stream: ordered and lossless, and closed with the page. Callbacks
+ * that consume it run outside the Angular zone, so callers that touch Angular state re-enter the zone
+ * themselves, as they did with the web transport.
  */
 export class WailsTransport implements Transport {
     private connection: Promise<string> | null = null;
@@ -68,21 +69,11 @@ export class WailsTransport implements Transport {
         throwIfAborted(signal);
         const request = encode(method.input, await firstOf(input));
         const connectionID = await this.connect();
-        const handle = new StreamHandle(this.port, crypto.randomUUID());
+        throwIfAborted(signal);
+        const handle = new StreamHandle(this.port.openStream(), {connectionID, method: procedure(method), request});
         this.openStreams.add(handle);
         handle.onFinished = () => this.openStreams.delete(handle);
-        // Listen before starting: events can arrive as soon as the start call has been made.
-        handle.listen();
         signal?.addEventListener('abort', () => handle.abort(), { once: true });
-        try {
-            await this.port.startStream(connectionID, handle.id, procedure(method), request);
-        } catch (e) {
-            handle.discard();
-            throw toConnectError(e);
-        }
-        if (signal?.aborted) {
-            handle.abort();
-        }
         return {
             stream: true,
             service: method.parent,
@@ -131,39 +122,33 @@ export class WailsTransport implements Transport {
     }
 }
 
-/** Receives the events of one stream, in order, and exposes them as an async iterable. */
+/** Runs one server stream over a Wails stream and exposes its messages as an async iterable. */
 class StreamHandle {
     onFinished: (() => void) | null = null;
 
-    private unlisten: (() => void) | null = null;
-    private nextSeq = 1;
-    private readonly early = new Map<number, StreamEventPayload>();
     private readonly queue: Uint8Array[] = [];
     private waiting: (() => void) | null = null;
     private failure: ConnectError | null = null;
     private ended = false;
 
     constructor(
-        private readonly port: DaemonProxyPort,
-        readonly id: string,
-    ) {}
-
-    listen(): void {
-        this.unlisten = this.port.onStreamEvent(this.id, (event) => this.receive(event));
+        private readonly socket: DaemonStreamSocket,
+        request: { connectionID: string; method: string; request: string },
+    ) {
+        socket.onopen = () => socket.send(request);
+        socket.onmessage = (ev) => this.receive(ev.data);
+        // Go closes the stream after the last frame. A close without one means the stream was cut
+        // off: the app is shutting down or the connection was closed.
+        socket.onclose = () => this.finish(new ConnectError('stream closed', Code.Unavailable));
     }
 
-    /** Stops listening without telling the proxy; used when the stream never started. */
-    discard(): void {
-        this.finish(null);
-    }
-
-    /** Cancels the stream on the proxy and ends it locally with a canceled error. */
+    /** Closes the stream, which cancels it in Go, and ends it locally with a canceled error. */
     abort(): void {
         if (this.ended) {
             return;
         }
-        this.port.cancelStream(this.id).catch((e: unknown) => console.debug(`Failed to cancel stream: ${e}`));
         this.finish(new ConnectError('stream canceled', Code.Canceled));
+        this.socket.close();
     }
 
     async *messages<O extends DescMessage>(output: O) {
@@ -185,37 +170,32 @@ class StreamHandle {
         }
     }
 
-    private receive(event: StreamEventPayload): void {
+    private receive(frame: DaemonStreamFrame): void {
         if (this.ended) {
             return;
         }
-        this.early.set(event.seq, event);
-        for (let next = this.early.get(this.nextSeq); next && !this.ended; next = this.early.get(this.nextSeq)) {
-            this.early.delete(this.nextSeq);
-            this.nextSeq++;
-            this.apply(next);
-        }
-    }
-
-    private apply(event: StreamEventPayload): void {
-        switch (event.kind) {
+        switch (frame.kind) {
             case 'message':
-                this.queue.push(base64Decode(event.data ?? ''));
+                this.queue.push(base64Decode(frame.data ?? ''));
                 this.wake();
                 break;
             case 'end':
                 this.finish(null);
                 break;
             default:
-                this.finish(new ConnectError(event.message ?? 'stream failed', codeFromName(event.code ?? '')));
+                this.finish(new ConnectError(frame.message ?? 'stream failed', codeFromName(frame.code ?? '')));
         }
     }
 
     private finish(failure: ConnectError | null): void {
+        if (this.ended) {
+            return;
+        }
         this.failure = failure;
         this.ended = true;
-        this.unlisten?.();
-        this.unlisten = null;
+        this.socket.onopen = null;
+        this.socket.onmessage = null;
+        this.socket.onclose = null;
         this.onFinished?.();
         this.wake();
     }
@@ -226,8 +206,6 @@ class StreamHandle {
         resolve?.();
     }
 }
-
-const CODE_PREFIX = /^([a-z_]+): /;
 
 function procedure(method: DescMethodUnary | DescMethodStreaming): string {
     return `/${method.parent.typeName}/${method.name}`;
@@ -260,15 +238,7 @@ export function codeFromName(name: string): Code {
     return typeof code === 'number' ? code : Code.Unknown;
 }
 
-/** Turns an error from a Wails binding into a ConnectError; Go errors carry a `<code>: ` prefix. */
+/** Turns an error from a Wails binding (OpenConnection) into a ConnectError. */
 function toConnectError(error: unknown): ConnectError {
-    if (error instanceof ConnectError) {
-        return error;
-    }
-    const text = error instanceof Error ? error.message : String(error);
-    const match = CODE_PREFIX.exec(text);
-    if (match) {
-        return new ConnectError(text.slice(match[0].length), codeFromName(match[1]));
-    }
-    return new ConnectError(text, Code.Unavailable);
+    return new ConnectError(error instanceof Error ? error.message : String(error), Code.Unavailable);
 }

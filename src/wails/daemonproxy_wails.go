@@ -1,28 +1,14 @@
 package main
 
 import (
-	"context"
-
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
-type (
-	// wailsEmitter sends events through the Wails application.
-	wailsEmitter struct {
-		app *application.App
-	}
-)
-
-func (e wailsEmitter) Emit(name string, data any) {
-	e.app.Event.Emit(name, data)
-}
-
-// ServiceStartup is called by Wails when the service is initialized.
-func (p *DaemonProxy) ServiceStartup(_ context.Context, _ application.ServiceOptions) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.emitter == nil {
-		p.emitter = wailsEmitter{app: application.Get()}
-	}
-	return nil
+// registerDaemonStream serves server-streaming RPCs to the page over a Wails stream. A Wails stream
+// is point-to-point, ordered and lossless, and it closes with the page, so a stream of a page that
+// went away does not keep running.
+func registerDaemonStream(app *application.App, proxy *DaemonProxy) {
+	app.HandleStream(daemonStreamName, func(c *application.StreamConn) {
+		proxy.serveStream(c)
+	})
 }

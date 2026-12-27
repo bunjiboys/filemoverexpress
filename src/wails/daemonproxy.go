@@ -4,12 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
-	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,7 +21,6 @@ const (
 	proxyOrigin        = "http://wails.localhost"
 	proxyAuthHeader    = "x-fme-key"
 	proxyProcedurePath = "/fme.v1.FmeService/"
-	proxyStreamEvent   = "fme:stream:"
 
 	defaultCallTimeout = 30 * time.Second
 	maxCallTimeout     = 10 * time.Minute
@@ -30,12 +28,13 @@ const (
 	codeInvalidArgument = "invalid_argument"
 	codeNotFound        = "not_found"
 
+	// daemonStreamName is the Wails stream that carries server-streaming RPCs to the page.
+	daemonStreamName = "fme-daemon-stream"
+
 	streamKindMessage = "message"
 	streamKindEnd     = "end"
 	streamKindError   = "error"
 )
-
-var streamIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 type (
 	// ConnectionSpec describes a daemon a connection is opened to.
@@ -52,18 +51,27 @@ type (
 		Message  string
 	}
 
-	// StreamEvent is the payload of a "fme:stream:<streamID>" event.
-	StreamEvent struct {
-		Seq     int    `json:"seq"`
+	// StreamRequest is the first frame the page sends on a daemon stream.
+	StreamRequest struct {
+		ConnectionID string `json:"connectionID"`
+		Method       string `json:"method"`
+		Request      []byte `json:"request"`
+	}
+
+	// StreamFrame is a frame Go sends on a daemon stream. "end" or "error" is the last frame.
+	StreamFrame struct {
 		Kind    string `json:"kind"`
 		Data    []byte `json:"data,omitempty"`
 		Code    string `json:"code,omitempty"`
 		Message string `json:"message,omitempty"`
 	}
 
-	// eventEmitter delivers stream events to the GUI.
-	eventEmitter interface {
-		Emit(name string, data any)
+	// streamConn is the part of a Wails StreamConn the proxy uses.
+	streamConn interface {
+		Receive() ([]byte, error)
+		Send(data []byte) error
+		Context() context.Context
+		Close() error
 	}
 
 	// proxyClock supplies timers so tests can control time.
@@ -71,17 +79,14 @@ type (
 		NewTimer(d time.Duration) (<-chan time.Time, func())
 	}
 
-	// DaemonProxy is the bound service that owns the connections to daemons. Every connection and
-	// stream has an owner: a stream goroutine belongs to its connection, and ServiceShutdown and
-	// CloseConnection cancel and wait for them.
+	// DaemonProxy is the bound service that owns the connections to daemons. A daemon stream belongs
+	// to its connection: CloseConnection and ServiceShutdown cancel it and wait for its handler.
 	DaemonProxy struct {
-		emitter    eventEmitter
 		clock      proxyClock
 		httpClient func() *http.Client
 
-		mu      sync.Mutex
-		conns   map[string]*proxyConn
-		streams map[string]*proxyStream
+		mu    sync.Mutex
+		conns map[string]*proxyConn
 	}
 
 	proxyConn struct {
@@ -91,16 +96,6 @@ type (
 		ctx     context.Context
 		cancel  context.CancelFunc
 		wg      sync.WaitGroup
-	}
-
-	proxyStream struct {
-		id     string
-		conn   *proxyConn
-		cancel context.CancelFunc
-
-		mu        sync.Mutex
-		seq       int
-		cancelled bool
 	}
 
 	// rawCodec passes serialized protobuf bytes through unchanged, so the proxy needs no per-RPC code.
@@ -134,18 +129,16 @@ func (realClock) NewTimer(d time.Duration) (<-chan time.Time, func()) {
 	return t.C, func() { t.Stop() }
 }
 
-// NewDaemonProxy creates the service that is registered with Wails. The emitter is set in ServiceStartup.
+// NewDaemonProxy creates the service that is registered with Wails.
 func NewDaemonProxy() *DaemonProxy {
-	return buildDaemonProxy(nil, realClock{}, func() *http.Client { return &http.Client{} })
+	return buildDaemonProxy(realClock{}, func() *http.Client { return &http.Client{} })
 }
 
-func buildDaemonProxy(emitter eventEmitter, clock proxyClock, httpClient func() *http.Client) *DaemonProxy {
+func buildDaemonProxy(clock proxyClock, httpClient func() *http.Client) *DaemonProxy {
 	return &DaemonProxy{
-		emitter:    emitter,
 		clock:      clock,
 		httpClient: httpClient,
 		conns:      map[string]*proxyConn{},
-		streams:    map[string]*proxyStream{},
 	}
 }
 
@@ -157,11 +150,10 @@ func (p *DaemonProxy) ServiceShutdown() error {
 		conns = append(conns, c)
 		delete(p.conns, id)
 	}
-	streams := p.streamsOf(conns...)
 	p.mu.Unlock()
 
 	for _, c := range conns {
-		c.stop(streams)
+		c.stop()
 	}
 	return nil
 }
@@ -196,15 +188,11 @@ func (p *DaemonProxy) CloseConnection(connectionID string) error {
 	p.mu.Lock()
 	conn, ok := p.conns[connectionID]
 	delete(p.conns, connectionID)
-	var streams []*proxyStream
-	if ok {
-		streams = p.streamsOf(conn)
-	}
 	p.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("connection %q not found", connectionID)
 	}
-	conn.stop(streams)
+	conn.stop()
 	return nil
 }
 
@@ -251,84 +239,77 @@ func (p *DaemonProxy) Call(connectionID, method string, request []byte, timeoutM
 	return CallResult{Response: *res.Msg}
 }
 
-// StartStream starts a server-streaming RPC. The GUI chooses streamID and listens to
-// "fme:stream:<streamID>" before calling, so no event can be missed.
-func (p *DaemonProxy) StartStream(connectionID, streamID, method string, request []byte) error {
-	if !streamIDPattern.MatchString(streamID) {
-		return fmt.Errorf("%s: streamID must be a lowercase UUID", codeInvalidArgument)
+// serveStream serves one page connection to the daemon stream; see registerDaemonStream.
+func (p *DaemonProxy) serveStream(c streamConn) {
+	defer func() { _ = c.Close() }()
+
+	first, err := c.Receive()
+	if err != nil {
+		return
 	}
-	if !validMethod(method) {
-		return fmt.Errorf("%s: method %q is not allowed", codeInvalidArgument, method)
+	var req StreamRequest
+	if err := json.Unmarshal(first, &req); err != nil {
+		sendFrame(c, requestError(codeInvalidArgument, "invalid stream request"))
+		return
+	}
+	if !validMethod(req.Method) {
+		sendFrame(c, requestError(codeInvalidArgument, fmt.Sprintf("method %q is not allowed", req.Method)))
+		return
 	}
 
+	conn := p.joinStream(req.ConnectionID)
+	if conn == nil {
+		sendFrame(c, requestError(codeNotFound, fmt.Sprintf("connection %q not found", req.ConnectionID)))
+		return
+	}
+	defer conn.wg.Done()
+
+	// The daemon stream ends when the page goes away or when the connection is closed.
+	ctx, cancel := context.WithCancel(conn.ctx)
+	defer cancel()
+	stopAfter := context.AfterFunc(c.Context(), cancel)
+	defer stopAfter()
+
+	frame := forward(ctx, c, conn, req)
+	// Nothing is sent once the page or the connection's owner stopped the stream.
+	if c.Context().Err() != nil || conn.ctx.Err() != nil {
+		return
+	}
+	sendFrame(c, frame)
+}
+
+// joinStream finds the connection and registers a stream on it while p.mu is held, so a concurrent
+// CloseConnection either sees the stream and waits for it, or the stream never starts.
+func (p *DaemonProxy) joinStream(connectionID string) *proxyConn {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	conn, ok := p.conns[connectionID]
 	if !ok {
-		return fmt.Errorf("%s: connection %q not found", codeNotFound, connectionID)
+		return nil
 	}
-	if _, dup := p.streams[streamID]; dup {
-		return fmt.Errorf("%s: stream %q is already running", codeInvalidArgument, streamID)
-	}
-
-	ctx, cancel := context.WithCancel(conn.ctx)
-	s := &proxyStream{id: streamID, conn: conn, cancel: cancel}
-	p.streams[streamID] = s
 	conn.wg.Add(1)
-	// The stream goroutine is owned by its connection: CloseConnection and ServiceShutdown cancel
-	// ctx and wait on conn.wg.
-	go p.runStream(ctx, s, method, request)
-	return nil
+	return conn
 }
 
-// CancelStream stops a stream. It is idempotent, and no event for the stream is emitted after it returns.
-func (p *DaemonProxy) CancelStream(streamID string) error {
-	p.mu.Lock()
-	s, ok := p.streams[streamID]
-	p.mu.Unlock()
-	if ok {
-		s.stop()
-	}
-	return nil
-}
-
-func (p *DaemonProxy) runStream(ctx context.Context, s *proxyStream, method string, request []byte) {
-	defer s.conn.wg.Done()
-	defer func() {
-		p.mu.Lock()
-		delete(p.streams, s.id)
-		p.mu.Unlock()
-		s.cancel()
-	}()
-
-	st, err := s.conn.newClient(method).CallServerStream(ctx, s.conn.newRequest(request))
+// forward runs the daemon stream, sends each message on c, and returns the terminal frame.
+func forward(ctx context.Context, c streamConn, conn *proxyConn, req StreamRequest) StreamFrame {
+	st, err := conn.newClient(req.Method).CallServerStream(ctx, conn.newRequest(req.Request))
 	if err != nil {
-		s.emitError(p.emitter, err)
-		return
+		return errorFrame(err)
 	}
 	defer func() { _ = st.Close() }()
 
 	for st.Receive() {
-		s.emit(p.emitter, StreamEvent{Kind: streamKindMessage, Data: *st.Msg()})
-	}
-	if err := st.Err(); err != nil {
-		s.emitError(p.emitter, err)
-		return
-	}
-	s.emit(p.emitter, StreamEvent{Kind: streamKindEnd})
-}
-
-// streamsOf returns the running streams that belong to conns. The caller holds p.mu.
-func (p *DaemonProxy) streamsOf(conns ...*proxyConn) []*proxyStream {
-	var out []*proxyStream
-	for _, s := range p.streams {
-		if slices.Contains(conns, s.conn) {
-			out = append(out, s)
+		if !sendFrame(c, StreamFrame{Kind: streamKindMessage, Data: *st.Msg()}) {
+			// The page is gone; HandleStream sends nothing more.
+			return StreamFrame{}
 		}
 	}
-	return out
+	if err := st.Err(); err != nil {
+		return errorFrame(err)
+	}
+	return StreamFrame{Kind: streamKindEnd}
 }
-
 func (p *DaemonProxy) lookup(connectionID string) (*proxyConn, *CallResult) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -352,44 +333,28 @@ func (c *proxyConn) newRequest(body []byte) *connect.Request[[]byte] {
 	return req
 }
 
-// stop silences the given streams (an owner-initiated stop emits nothing), then cancels everything
-// the connection owns and waits for its stream goroutines.
-func (c *proxyConn) stop(streams []*proxyStream) {
-	for _, s := range streams {
-		s.silence()
-	}
+// stop cancels everything the connection owns and waits for its stream handlers to return.
+func (c *proxyConn) stop() {
 	c.cancel()
 	c.wg.Wait()
 	c.client.CloseIdleConnections()
 }
 
-func (s *proxyStream) stop() {
-	s.silence()
-	s.cancel()
-}
-
-// silence stops the stream from emitting any further event.
-func (s *proxyStream) silence() {
-	s.mu.Lock()
-	s.cancelled = true
-	s.mu.Unlock()
-}
-
-// emit sends one event unless the stream was cancelled. The lock makes "nothing after CancelStream
-// returns" hold, and it keeps seq strictly increasing.
-func (s *proxyStream) emit(emitter eventEmitter, ev StreamEvent) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.cancelled {
-		return
+// sendFrame marshals and sends one frame. It reports false when the page can no longer receive.
+func sendFrame(c streamConn, frame StreamFrame) bool {
+	data, err := json.Marshal(frame)
+	if err != nil {
+		return false
 	}
-	s.seq++
-	ev.Seq = s.seq
-	emitter.Emit(proxyStreamEvent+s.id, ev)
+	return c.Send(data) == nil
 }
 
-func (s *proxyStream) emitError(emitter eventEmitter, err error) {
-	s.emit(emitter, StreamEvent{Kind: streamKindError, Code: connect.CodeOf(err).String(), Message: err.Error()})
+func requestError(code, message string) StreamFrame {
+	return StreamFrame{Kind: streamKindError, Code: code, Message: message}
+}
+
+func errorFrame(err error) StreamFrame {
+	return StreamFrame{Kind: streamKindError, Code: connect.CodeOf(err).String(), Message: err.Error()}
 }
 
 // newConnectionID returns a random identifier for a connection.

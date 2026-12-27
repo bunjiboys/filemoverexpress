@@ -1,23 +1,36 @@
-import { Events } from '@wailsio/runtime';
+import { JSONStream } from '@wailsio/runtime';
 import {
     Call,
-    CancelStream,
     CloseConnection,
     OpenConnection,
-    StartStream,
 } from '@wailsApp/daemonproxy';
 import { CallResult as BoundCallResult, ConnectionSpec } from '@wailsApp/models';
 
-/** Name prefix of the Wails events that carry a stream's messages; the stream ID follows it. */
-export const STREAM_EVENT_PREFIX = 'fme:stream:';
+/** Name of the Wails stream that carries server-streaming RPCs; registered in src/wails/daemonproxy_wails.go. */
+export const DAEMON_STREAM_NAME = 'fme-daemon-stream';
 
-/** Payload of a stream event, as emitted by the Go DaemonProxy. `data` is base64 protobuf. */
-export interface StreamEventPayload {
-    seq: number;
+/** First frame the page sends on a daemon stream. `request` is base64 protobuf. */
+export interface DaemonStreamRequest {
+    connectionID: string;
+    method: string;
+    request: string;
+}
+
+/** A frame Go sends on a daemon stream. `end` or `error` is the last one. `data` is base64 protobuf. */
+export interface DaemonStreamFrame {
     kind: 'message' | 'end' | 'error';
     data?: string;
     code?: string;
     message?: string;
+}
+
+/** The part of a Wails JSON stream the transport uses; it follows the WebSocket interface. */
+export interface DaemonStreamSocket {
+    onopen: ((ev: Event) => void) | null;
+    onmessage: ((ev: MessageEvent<DaemonStreamFrame>) => void) | null;
+    onclose: ((ev: CloseEvent) => void) | null;
+    send(value: DaemonStreamRequest): void;
+    close(): void;
 }
 
 /** Outcome of a unary call. `Code` is empty on success, otherwise a Connect code name. */
@@ -28,13 +41,11 @@ export interface DaemonProxyPort {
     openConnection(spec: { bookmarkID: string; address: string; psk: string }): Promise<string>;
     closeConnection(connectionID: string): Promise<void>;
     call(connectionID: string, method: string, requestBase64: string, timeoutMs: number): Promise<DaemonCallResult>;
-    startStream(connectionID: string, streamID: string, method: string, requestBase64: string): Promise<void>;
-    cancelStream(streamID: string): Promise<void>;
-    /** Registers a listener for a stream's events and returns a function that removes it. */
-    onStreamEvent(streamID: string, callback: (event: StreamEventPayload) => void): () => void;
+    /** Opens a new connection to the daemon stream. */
+    openStream(): DaemonStreamSocket;
 }
 
-/** DaemonProxyPort backed by the generated Wails bindings and the Wails event bus. */
+/** DaemonProxyPort backed by the generated Wails bindings and a Wails stream. */
 export const wailsDaemonProxy: DaemonProxyPort = {
     openConnection: (spec) => OpenConnection(new ConnectionSpec({
         BookmarkID: spec.bookmarkID,
@@ -43,9 +54,5 @@ export const wailsDaemonProxy: DaemonProxyPort = {
     })),
     closeConnection: (connectionID) => CloseConnection(connectionID),
     call: (connectionID, method, requestBase64, timeoutMs) => Call(connectionID, method, requestBase64, timeoutMs),
-    startStream: (connectionID, streamID, method, requestBase64) => StartStream(connectionID, streamID, method, requestBase64),
-    cancelStream: (streamID) => CancelStream(streamID),
-    onStreamEvent: (streamID, callback) => Events.On(STREAM_EVENT_PREFIX + streamID, (event) => {
-        callback(event.data as StreamEventPayload);
-    }),
+    openStream: () => JSONStream(DAEMON_STREAM_NAME) as unknown as DaemonStreamSocket,
 };

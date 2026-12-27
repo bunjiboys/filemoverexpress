@@ -7,54 +7,67 @@ import { createAsyncIterable } from '@connectrpc/connect/protocol';
 import { EventType } from '@gen/es/fme/v1/events_pb';
 import { FmeService, ListEventsRequestSchema, ListEventsResponseSchema } from '@gen/es/fme/v1/fme_service_pb';
 import { ShutdownRequestSchema, ShutdownResponseSchema, ShutdownResult } from '@gen/es/fme/v1/shared_pb';
-import { DaemonCallResult, DaemonProxyPort, StreamEventPayload } from '@services/wails/daemon-proxy';
+import { DaemonCallResult, DaemonProxyPort, DaemonStreamFrame, DaemonStreamRequest, DaemonStreamSocket } from '@services/wails/daemon-proxy';
 import { codeFromName, WailsTransport } from './wails-transport';
 
 const TARGET = {bookmarkID: 'Local Daemon', address: 'http://127.0.0.1:9999', psk: 'key'};
 const SHUTDOWN_RESULT = 1 as ShutdownResult;
 
-/** In-memory DaemonProxyPort: records calls and lets a test push stream events. */
+/** A Wails JSON stream stand-in: the test opens it, pushes frames from "Go" and closes it. */
+class FakeSocket implements DaemonStreamSocket {
+    onopen: ((ev: Event) => void) | null = null;
+    onmessage: ((ev: MessageEvent<DaemonStreamFrame>) => void) | null = null;
+    onclose: ((ev: CloseEvent) => void) | null = null;
+    readonly sent: DaemonStreamRequest[] = [];
+    closed = false;
+
+    send(value: DaemonStreamRequest): void {
+        this.sent.push(value);
+    }
+
+    close(): void {
+        this.closed = true;
+    }
+
+    open(): void {
+        this.onopen?.(new Event('open'));
+    }
+
+    frame(frame: DaemonStreamFrame): void {
+        this.onmessage?.({data: frame} as MessageEvent<DaemonStreamFrame>);
+    }
+
+    goClose(): void {
+        this.onclose?.({} as CloseEvent);
+    }
+}
+
+/** In-memory DaemonProxyPort: records calls and hands out fake streams. */
 class FakePort implements DaemonProxyPort {
-    readonly order: string[] = [];
-    readonly listeners = new Map<string, (event: StreamEventPayload) => void>();
+    readonly sockets: FakeSocket[] = [];
     callResult: DaemonCallResult = {Response: '', Code: '', Message: ''};
-    startError: Error | null = null;
     openError: Error | null = null;
 
-    openConnection = vi.fn((__spec: { bookmarkID: string; address: string; psk: string }) => {
-        this.order.push('open');
-        return this.openError ? Promise.reject(this.openError) : Promise.resolve('conn-1');
-    });
+    openConnection = vi.fn((__spec: { bookmarkID: string; address: string; psk: string }) =>
+        this.openError ? Promise.reject(this.openError) : Promise.resolve('conn-1'));
     closeConnection = vi.fn((__id: string) => Promise.resolve());
     call = vi.fn((__id: string, __method: string, __request: string, __timeoutMs: number) => Promise.resolve(this.callResult));
-    startStream = vi.fn((__id: string, __streamID: string, __method: string, __request: string) => {
-        this.order.push('start');
-        return this.startError ? Promise.reject(this.startError) : Promise.resolve();
-    });
-    cancelStream = vi.fn((__streamID: string) => Promise.resolve());
-    onStreamEvent = vi.fn((streamID: string, callback: (event: StreamEventPayload) => void) => {
-        this.order.push('listen');
-        this.listeners.set(streamID, callback);
-        return () => {
-            this.listeners.delete(streamID);
-        };
+    openStream = vi.fn(() => {
+        const socket = new FakeSocket();
+        this.sockets.push(socket);
+        return socket;
     });
 
-    /** The ID of the stream the transport started most recently. */
-    get streamID(): string {
-        return this.startStream.mock.calls[this.startStream.mock.calls.length - 1][1];
-    }
-
-    emit(event: StreamEventPayload): void {
-        this.listeners.get(this.streamID)?.(event);
+    /** The stream the transport opened most recently. */
+    get socket(): FakeSocket {
+        return this.sockets[this.sockets.length - 1];
     }
 }
 
-function message(seq: number, type: EventType): StreamEventPayload {
+function message(type: EventType): DaemonStreamFrame {
     const bytes = toBinary(ListEventsResponseSchema, create(ListEventsResponseSchema, {eventType: type}));
-    return {seq, kind: 'message', data: base64Encode(bytes)};
+    return {kind: 'message', data: base64Encode(bytes)};
 }
-
 async function collect(iterable: AsyncIterable<{ eventType: EventType }>): Promise<EventType[]> {
     const out: EventType[] = [];
     for await (const item of iterable) {
@@ -157,77 +170,40 @@ describe('WailsTransport', () => {
     describe('server streaming', () => {
         const request = () => once(create(ListEventsRequestSchema));
 
-        it('reads the request from connect-es own request iterable', async () => {
-            // Clients wrap the request in connect-es's async iterable. The transport reads one item
-            // with next() and does not wait on the iterable's return(), which hung in the
-            // production build.
-            const res = await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined,
+        it('sends the request frame once the stream is open', async () => {
+            await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined,
                 createAsyncIterable([create(ListEventsRequestSchema, {count: 3})]));
-            const collected = collect(res.message);
+            expect(port.socket.sent).toEqual([]);
 
-            port.emit({seq: 1, kind: 'end'});
+            port.socket.open();
 
-            expect(await collected).toEqual([]);
-            const sent = port.startStream.mock.calls[0][3];
-            expect(fromBinary(ListEventsRequestSchema, base64Decode(sent)).count).toBe(3);
+            expect(port.socket.sent).toHaveLength(1);
+            const [sent] = port.socket.sent;
+            expect(sent.connectionID).toBe('conn-1');
+            expect(sent.method).toBe('/fme.v1.FmeService/ListEvents');
+            expect(fromBinary(ListEventsRequestSchema, base64Decode(sent.request)).count).toBe(3);
         });
 
-        it('rejects a stream call without a request message', async () => {
-            const error = await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined,
-                createAsyncIterable([])).catch((e: unknown) => e);
-
-            expect((error as ConnectError).code).toBe(Code.InvalidArgument);
-            expect(port.startStream).not.toHaveBeenCalled();
-        });
-
-        it('registers its listener before it starts the stream', async () => {
+        it('opens a new stream for every call', async () => {
+            await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined, request());
             await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined, request());
 
-            expect(port.order).toEqual(['open',
-                'listen',
-                'start']);
-        });
-
-        it('starts the procedure with a lowercase UUID stream ID', async () => {
-            await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined, request());
-
-            const [id,
-                streamID,
-                method] = port.startStream.mock.calls[0];
-            expect(id).toBe('conn-1');
-            expect(streamID).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-            expect(method).toBe('/fme.v1.FmeService/ListEvents');
-        });
-
-        it('uses a new stream ID for every stream', async () => {
-            await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined, once(create(ListEventsRequestSchema)));
-            const first = port.streamID;
-            await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined, once(create(ListEventsRequestSchema)));
-
-            expect(port.streamID).not.toBe(first);
+            expect(port.openStream).toHaveBeenCalledTimes(2);
+            expect(port.sockets[0]).not.toBe(port.sockets[1]);
         });
 
         it('delivers messages in order and ends cleanly', async () => {
             const res = await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined, request());
             const collected = collect(res.message);
 
-            port.emit(message(1, 1 as EventType));
-            port.emit(message(2, 2 as EventType));
-            port.emit({seq: 3, kind: 'end'});
+            port.socket.open();
+            port.socket.frame(message(1 as EventType));
+            port.socket.frame(message(2 as EventType));
+            port.socket.frame({kind: 'end'});
+            port.socket.goClose();
 
             expect(await collected).toEqual([1, 2]);
-            expect(port.listeners.size).toBe(0);
-        });
-
-        it('puts events that arrive out of order back in sequence', async () => {
-            const res = await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined, request());
-            const collected = collect(res.message);
-
-            port.emit(message(2, 2 as EventType));
-            port.emit({seq: 3, kind: 'end'});
-            port.emit(message(1, 1 as EventType));
-
-            expect(await collected).toEqual([1, 2]);
+            expect(res.stream).toBe(true);
         });
 
         it('delivers earlier messages and then throws the stream error', async () => {
@@ -239,8 +215,8 @@ describe('WailsTransport', () => {
                 }
             })().catch((e: unknown) => e);
 
-            port.emit(message(1, 1 as EventType));
-            port.emit({seq: 2, kind: 'error', code: 'unauthenticated', message: 'bad key'});
+            port.socket.frame(message(1 as EventType));
+            port.socket.frame({kind: 'error', code: 'unauthenticated', message: 'bad key'});
             const error = await done;
 
             expect(seen).toEqual([1]);
@@ -249,28 +225,56 @@ describe('WailsTransport', () => {
             expect((error as ConnectError).rawMessage).toBe('bad key');
         });
 
-        it('cancels the stream on the proxy and throws Canceled when aborted', async () => {
+        it('uses defaults for an error frame without code or message', async () => {
+            const res = await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined, request());
+            const done = collect(res.message).catch((e: unknown) => e);
+
+            port.socket.frame({kind: 'error'});
+
+            expect((await done as ConnectError).code).toBe(Code.Unknown);
+        });
+
+        it('treats a close without a final frame as unavailable', async () => {
+            const res = await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined, request());
+            const done = collect(res.message).catch((e: unknown) => e);
+
+            port.socket.frame(message(1 as EventType));
+            port.socket.goClose();
+            const error = await done;
+
+            expect((error as ConnectError).code).toBe(Code.Unavailable);
+        });
+
+        it('ignores frames after the stream ended', async () => {
+            const res = await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined, request());
+            const socket = port.socket;
+            const onmessage = socket.onmessage;
+            socket.frame({kind: 'end'});
+
+            onmessage?.({data: message(5 as EventType)} as MessageEvent<DaemonStreamFrame>);
+
+            expect(await collect(res.message)).toEqual([]);
+            expect(socket.onmessage).toBeNull();
+        });
+
+        it('closes the stream and throws Canceled when aborted', async () => {
             const controller = new AbortController();
             const res = await transport.stream(FmeService.method.listEvents, controller.signal, undefined, undefined, request());
             const done = collect(res.message).catch((e: unknown) => e);
-            const id = port.streamID;
 
             controller.abort();
             const error = await done;
 
-            expect(port.cancelStream).toHaveBeenCalledWith(id);
+            expect(port.socket.closed).toBe(true);
             expect((error as ConnectError).code).toBe(Code.Canceled);
-            expect(port.listeners.size).toBe(0);
         });
 
-        it('rejects with the proxy error when the stream cannot start', async () => {
-            port.startError = new Error('invalid_argument: stream is already running');
-
-            const error = await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined, request()).catch((e: unknown) => e);
+        it('rejects a stream call without a request message', async () => {
+            const error = await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined,
+                createAsyncIterable([])).catch((e: unknown) => e);
 
             expect((error as ConnectError).code).toBe(Code.InvalidArgument);
-            expect((error as ConnectError).rawMessage).toBe('stream is already running');
-            expect(port.listeners.size).toBe(0);
+            expect(port.openStream).not.toHaveBeenCalled();
         });
 
         it('rejects when already aborted', async () => {
@@ -280,7 +284,18 @@ describe('WailsTransport', () => {
             const error = await transport.stream(FmeService.method.listEvents, controller.signal, undefined, undefined, request()).catch((e: unknown) => e);
 
             expect((error as ConnectError).code).toBe(Code.Canceled);
-            expect(port.startStream).not.toHaveBeenCalled();
+            expect(port.openStream).not.toHaveBeenCalled();
+        });
+
+        it('rejects when aborted while the connection opens', async () => {
+            const controller = new AbortController();
+            const pending = transport.stream(FmeService.method.listEvents, controller.signal, undefined, undefined, request());
+            controller.abort();
+
+            const error = await pending.catch((e: unknown) => e);
+
+            expect((error as ConnectError).code).toBe(Code.Canceled);
+            expect(port.openStream).not.toHaveBeenCalled();
         });
 
         it.each(['client_streaming', 'bidi_streaming'] as const)('refuses %s calls as unimplemented', async (kind) => {
@@ -289,21 +304,20 @@ describe('WailsTransport', () => {
             const error = await transport.stream(method, undefined, undefined, undefined, request()).catch((e: unknown) => e);
 
             expect((error as ConnectError).code).toBe(Code.Unimplemented);
-            expect(port.startStream).not.toHaveBeenCalled();
+            expect(port.openStream).not.toHaveBeenCalled();
         });
     });
-
     describe('close', () => {
         it('cancels open streams and releases the connection once', async () => {
             const res = await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined, once(create(ListEventsRequestSchema)));
             const done = collect(res.message).catch((e: unknown) => e);
-            const id = port.streamID;
+            const socket = port.socket;
 
             await transport.close();
             await transport.close();
             const error = await done;
 
-            expect(port.cancelStream).toHaveBeenCalledWith(id);
+            expect(socket.closed).toBe(true);
             expect((error as ConnectError).code).toBe(Code.Canceled);
             expect(port.closeConnection).toHaveBeenCalledTimes(1);
             expect(port.closeConnection).toHaveBeenCalledWith('conn-1');

@@ -23,10 +23,6 @@ const (
 	procListEvents = proxyProcedurePath + "ListEvents"
 	procBlocking   = proxyProcedurePath + "ListTasksForJobStream"
 
-	streamA = "11111111-1111-4111-8111-111111111111"
-	streamB = "22222222-2222-4222-8222-222222222222"
-	streamC = "33333333-3333-4333-8333-333333333333"
-
 	testPSK     = "secret-key"
 	errorMarker = 1
 )
@@ -34,17 +30,16 @@ const (
 type (
 	rawTestCodec struct{}
 
-	recordedEvent struct {
-		name  string
-		event StreamEvent
+	// fakeStreamConn stands in for a Wails StreamConn: the test pushes page frames into in and
+	// reads the frames Go sends from out.
+	fakeStreamConn struct {
+		in     chan []byte
+		out    chan StreamFrame
+		ctx    context.Context
+		cancel context.CancelFunc
+		closed chan struct{}
+		once   sync.Once
 	}
-
-	recorder struct {
-		mu     sync.Mutex
-		cond   *sync.Cond
-		events []recordedEvent
-	}
-
 	fakeTimer struct {
 		d time.Duration
 		c chan time.Time
@@ -85,53 +80,82 @@ func (rawTestCodec) Unmarshal(data []byte, m any) error {
 	return nil
 }
 
-func newRecorder() *recorder {
-	r := &recorder{}
-	r.cond = sync.NewCond(&r.mu)
-	return r
-}
-
-func (r *recorder) Emit(name string, data any) {
-	ev, ok := data.(StreamEvent)
-	if !ok {
-		panic("emitted payload is not a StreamEvent")
+func newFakeStreamConn() *fakeStreamConn {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &fakeStreamConn{
+		in:     make(chan []byte, 1),
+		out:    make(chan StreamFrame, 64),
+		ctx:    ctx,
+		cancel: cancel,
+		closed: make(chan struct{}),
 	}
-	r.mu.Lock()
-	r.events = append(r.events, recordedEvent{name: name, event: ev})
-	r.mu.Unlock()
-	r.cond.Broadcast()
 }
 
-func (r *recorder) forStream(streamID string) []StreamEvent {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var out []StreamEvent
-	for _, e := range r.events {
-		if e.name == proxyStreamEvent+streamID {
-			out = append(out, e.event)
-		}
+func (f *fakeStreamConn) Receive() ([]byte, error) {
+	select {
+	case b := <-f.in:
+		return b, nil
+	case <-f.ctx.Done():
+		return nil, errors.New("stream closed")
 	}
-	return out
 }
 
-// waitTerminal blocks until the stream has an end or error event. The package test timeout bounds it.
-func (r *recorder) waitTerminal(streamID string) []StreamEvent {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+func (f *fakeStreamConn) Send(data []byte) error {
+	if f.ctx.Err() != nil {
+		return errors.New("stream closed")
+	}
+	var frame StreamFrame
+	if err := json.Unmarshal(data, &frame); err != nil {
+		return err
+	}
+	select {
+	case f.out <- frame:
+		return nil
+	case <-f.ctx.Done():
+		return errors.New("stream closed")
+	}
+}
+
+func (f *fakeStreamConn) Context() context.Context { return f.ctx }
+
+func (f *fakeStreamConn) Close() error {
+	f.once.Do(func() { close(f.closed) })
+	return nil
+}
+
+// pageClose is the page closing its end of the stream.
+func (f *fakeStreamConn) pageClose() { f.cancel() }
+
+// open starts serveStream for one page connection and sends its request frame.
+func (env *testEnv) open(t *testing.T, connectionID, method string, request []byte) (*fakeStreamConn, chan struct{}) {
+	t.Helper()
+	c := newFakeStreamConn()
+	t.Cleanup(c.pageClose)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.proxy.serveStream(c)
+	}()
+	frame, err := json.Marshal(StreamRequest{ConnectionID: connectionID, Method: method, Request: request})
+	require.NoError(t, err)
+	c.in <- frame
+	return c, done
+}
+
+// frames collects every frame until Go closes the stream. The package test timeout bounds it.
+func (f *fakeStreamConn) frames(done chan struct{}) []StreamFrame {
+	<-done
+	<-f.closed
+	var out []StreamFrame
 	for {
-		var out []StreamEvent
-		for _, e := range r.events {
-			if e.name == proxyStreamEvent+streamID {
-				out = append(out, e.event)
-			}
-		}
-		if n := len(out); n > 0 && out[n-1].Kind != streamKindMessage {
+		select {
+		case fr := <-f.out:
+			out = append(out, fr)
+		default:
 			return out
 		}
-		r.cond.Wait()
 	}
 }
-
 func newFakeClock() *fakeClock {
 	return &fakeClock{added: make(chan *fakeTimer, 16)}
 }
@@ -212,7 +236,6 @@ func (d *fakeDaemon) handler() http.Handler {
 
 type testEnv struct {
 	proxy  *DaemonProxy
-	rec    *recorder
 	clock  *fakeClock
 	daemon *fakeDaemon
 	server *httptest.Server
@@ -228,14 +251,13 @@ func newTestEnv(t *testing.T, psk string) (*testEnv, string) {
 
 func finishEnv(t *testing.T, d *fakeDaemon, ts *httptest.Server, hc func() *http.Client, psk string) (*testEnv, string) {
 	t.Helper()
-	rec := newRecorder()
 	clock := newFakeClock()
-	p := buildDaemonProxy(rec, clock, hc)
+	p := buildDaemonProxy(clock, hc)
 	t.Cleanup(func() { _ = p.ServiceShutdown() })
 	id, err := p.OpenConnection(ConnectionSpec{BookmarkID: "b1", Address: ts.URL, PSK: psk})
 	require.NoError(t, err)
 	require.NotEmpty(t, id)
-	return &testEnv{proxy: p, rec: rec, clock: clock, daemon: d, server: ts}, id
+	return &testEnv{proxy: p, clock: clock, daemon: d, server: ts}, id
 }
 
 func TestCallRoundTrip(t *testing.T) {
@@ -401,7 +423,7 @@ func TestCallUnknownConnection(t *testing.T) {
 }
 
 func TestOpenConnectionValidatesAddress(t *testing.T) {
-	p := buildDaemonProxy(newRecorder(), newFakeClock(), func() *http.Client { return &http.Client{} })
+	p := buildDaemonProxy(newFakeClock(), func() *http.Client { return &http.Client{} })
 	t.Cleanup(func() { _ = p.ServiceShutdown() })
 
 	bad := []string{
@@ -432,99 +454,141 @@ func TestOpenConnectionValidatesAddress(t *testing.T) {
 func TestStreamDeliversMessagesInOrderThenEnd(t *testing.T) {
 	env, id := newTestEnv(t, testPSK)
 
-	require.NoError(t, env.proxy.StartStream(id, streamA, procListEvents, []byte{5}))
-	events := env.rec.waitTerminal(streamA)
+	c, done := env.open(t, id, procListEvents, []byte{5})
+	frames := c.frames(done)
 
-	require.Len(t, events, 6)
+	require.Len(t, frames, 6)
 	for i := range 5 {
-		assert.Equal(t, i+1, events[i].Seq)
-		assert.Equal(t, streamKindMessage, events[i].Kind)
-		assert.Equal(t, []byte{byte(i)}, events[i].Data)
+		assert.Equal(t, streamKindMessage, frames[i].Kind)
+		assert.Equal(t, []byte{byte(i)}, frames[i].Data)
 	}
-	assert.Equal(t, 6, events[5].Seq)
-	assert.Equal(t, streamKindEnd, events[5].Kind)
+	assert.Equal(t, StreamFrame{Kind: streamKindEnd}, frames[5])
 	h := env.daemon.lastHeaders()
 	assert.Equal(t, proxyOrigin, h.Get("Origin"))
 	assert.Equal(t, testPSK, h.Get(proxyAuthHeader))
 }
 
-func TestStreamServerErrorEndsWithErrorEvent(t *testing.T) {
+func TestStreamServerErrorEndsWithErrorFrame(t *testing.T) {
 	env, id := newTestEnv(t, "")
 
-	require.NoError(t, env.proxy.StartStream(id, streamA, procListEvents, []byte{2, errorMarker}))
-	events := env.rec.waitTerminal(streamA)
+	c, done := env.open(t, id, procListEvents, []byte{2, errorMarker})
+	frames := c.frames(done)
 
-	require.Len(t, events, 3)
-	assert.Equal(t, streamKindError, events[2].Kind)
-	assert.Equal(t, 3, events[2].Seq)
-	assert.Equal(t, "unauthenticated", events[2].Code)
-	assert.Contains(t, events[2].Message, "bad key")
+	require.Len(t, frames, 3)
+	assert.Equal(t, streamKindError, frames[2].Kind)
+	assert.Equal(t, "unauthenticated", frames[2].Code)
+	assert.Contains(t, frames[2].Message, "bad key")
 }
 
-func TestStreamUnreachableDaemonEmitsError(t *testing.T) {
+func TestStreamUnreachableDaemonSendsError(t *testing.T) {
 	d := newFakeDaemon()
 	ts := httptest.NewServer(d.handler())
 	env, id := finishEnv(t, d, ts, ts.Client, "")
 	ts.Close()
 
-	require.NoError(t, env.proxy.StartStream(id, streamA, procListEvents, []byte{1}))
-	events := env.rec.waitTerminal(streamA)
+	c, done := env.open(t, id, procListEvents, []byte{1})
+	frames := c.frames(done)
 
-	require.Len(t, events, 1)
-	assert.Equal(t, 1, events[0].Seq)
-	assert.Equal(t, streamKindError, events[0].Kind)
-	assert.Equal(t, "unavailable", events[0].Code)
+	require.Len(t, frames, 1)
+	assert.Equal(t, streamKindError, frames[0].Kind)
+	assert.Equal(t, "unavailable", frames[0].Code)
 }
 
-func TestStreamDaemonRestartMidStreamEmitsError(t *testing.T) {
+func TestStreamDaemonRestartMidStreamSendsError(t *testing.T) {
 	env, id := newTestEnv(t, "")
-	require.NoError(t, env.proxy.StartStream(id, streamA, procBlocking, nil))
+	c, done := env.open(t, id, procBlocking, nil)
 	<-env.daemon.blockingStarted
 
 	env.server.CloseClientConnections()
-	events := env.rec.waitTerminal(streamA)
+	frames := c.frames(done)
 
-	last := events[len(events)-1]
+	require.NotEmpty(t, frames)
+	last := frames[len(frames)-1]
 	assert.Equal(t, streamKindError, last.Kind)
 	assert.Equal(t, "unavailable", last.Code)
 }
 
-func TestCancelStreamIsIdempotentAndSilent(t *testing.T) {
+func TestStreamRequestErrors(t *testing.T) {
 	env, id := newTestEnv(t, "")
-	require.NoError(t, env.proxy.StartStream(id, streamA, procBlocking, nil))
-	<-env.daemon.blockingStarted
+	cases := []struct {
+		name  string
+		frame []byte
+		code  string
+	}{
+		{"not json", []byte("{"), codeInvalidArgument},
+		{"unknown connection", mustJSON(t, StreamRequest{ConnectionID: "nope", Method: procListEvents}), codeNotFound},
+		{"method not allowed", mustJSON(t, StreamRequest{ConnectionID: id, Method: "/other.v1.Service/ListEvents"}), codeInvalidArgument},
+		{"unknown method", mustJSON(t, StreamRequest{ConnectionID: id, Method: "/fme.v1.FmeService/Nope"}), codeInvalidArgument},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newFakeStreamConn()
+			t.Cleanup(c.pageClose)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				env.proxy.serveStream(c)
+			}()
+			c.in <- tc.frame
+			frames := c.frames(done)
 
-	require.NoError(t, env.proxy.CancelStream(streamA))
-	require.NoError(t, env.proxy.CancelStream(streamA))
-	<-env.daemon.blockingDone
-
-	assert.NoError(t, env.proxy.CancelStream("never-existed"))
-	assert.Empty(t, env.rec.forStream(streamA))
+			require.Len(t, frames, 1)
+			assert.Equal(t, streamKindError, frames[0].Kind)
+			assert.Equal(t, tc.code, frames[0].Code)
+		})
+	}
 }
 
-func TestCloseConnectionCancelsOnlyItsStreams(t *testing.T) {
+func TestStreamPageGoneBeforeRequest(t *testing.T) {
+	env, _ := newTestEnv(t, "")
+	c := newFakeStreamConn()
+	c.pageClose()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.proxy.serveStream(c)
+	}()
+
+	assert.Empty(t, c.frames(done))
+}
+
+func TestStreamPageCloseCancelsDaemonStream(t *testing.T) {
+	env, id := newTestEnv(t, "")
+	c, done := env.open(t, id, procBlocking, nil)
+	<-env.daemon.blockingStarted
+
+	c.pageClose()
+	<-env.daemon.blockingDone
+
+	assert.Empty(t, c.frames(done))
+}
+
+func TestCloseConnectionStopsOnlyItsStreams(t *testing.T) {
 	env, id := newTestEnv(t, "")
 	otherID, err := env.proxy.OpenConnection(ConnectionSpec{BookmarkID: "b2", Address: env.server.URL})
 	require.NoError(t, err)
-	require.NoError(t, env.proxy.StartStream(id, streamA, procBlocking, nil))
-	require.NoError(t, env.proxy.StartStream(id, streamB, procBlocking, nil))
-	require.NoError(t, env.proxy.StartStream(otherID, streamC, procBlocking, nil))
+	a, doneA := env.open(t, id, procBlocking, nil)
+	b, doneB := env.open(t, id, procBlocking, nil)
+	other, doneOther := env.open(t, otherID, procBlocking, nil)
 	for range 3 {
 		<-env.daemon.blockingStarted
 	}
 
 	require.NoError(t, env.proxy.CloseConnection(id))
-	<-env.daemon.blockingDone
-	<-env.daemon.blockingDone
 
-	assert.Empty(t, env.rec.forStream(streamA))
-	assert.Empty(t, env.rec.forStream(streamB))
+	// CloseConnection waits for the stream handlers, so both have returned and closed their stream.
+	assert.Empty(t, a.frames(doneA))
+	assert.Empty(t, b.frames(doneB))
+	<-env.daemon.blockingDone
+	<-env.daemon.blockingDone
 	assert.Equal(t, codeNotFound, env.proxy.Call(id, procShutdown, nil, 0).Code)
 	assert.Empty(t, env.proxy.Call(otherID, procShutdown, nil, 0).Code)
 
-	// The surviving stream still works: cancelling it now is what stops it.
-	require.NoError(t, env.proxy.CancelStream(streamC))
+	// The other connection's stream still runs until its page closes it.
+	other.pageClose()
 	<-env.daemon.blockingDone
+	assert.Empty(t, other.frames(doneOther))
 }
 
 func TestCloseConnectionUnknownIDIsNotFound(t *testing.T) {
@@ -535,73 +599,29 @@ func TestCloseConnectionUnknownIDIsNotFound(t *testing.T) {
 
 func TestServiceShutdownStopsAllStreams(t *testing.T) {
 	env, id := newTestEnv(t, "")
-	require.NoError(t, env.proxy.StartStream(id, streamA, procBlocking, nil))
-	require.NoError(t, env.proxy.StartStream(id, streamB, procBlocking, nil))
+	a, doneA := env.open(t, id, procBlocking, nil)
+	b, doneB := env.open(t, id, procBlocking, nil)
 	<-env.daemon.blockingStarted
 	<-env.daemon.blockingStarted
 
 	require.NoError(t, env.proxy.ServiceShutdown())
 
-	// ServiceShutdown waits for the stream goroutines, so both server handlers have seen the cancel.
+	assert.Empty(t, a.frames(doneA))
+	assert.Empty(t, b.frames(doneB))
 	<-env.daemon.blockingDone
 	<-env.daemon.blockingDone
-	assert.Empty(t, env.rec.forStream(streamA))
-	assert.Empty(t, env.rec.forStream(streamB))
 	assert.Equal(t, codeNotFound, env.proxy.Call(id, procShutdown, nil, 0).Code)
-}
-
-func TestStartStreamValidation(t *testing.T) {
-	env, id := newTestEnv(t, "")
-	require.NoError(t, env.proxy.StartStream(id, streamA, procBlocking, nil))
-	<-env.daemon.blockingStarted
-
-	bad := []struct {
-		name         string
-		conn, stream string
-		method       string
-	}{
-		{"unknown connection", "nope", streamB, procListEvents},
-		{"empty stream id", id, "", procListEvents},
-		{"not a uuid", id, "not-a-uuid", procListEvents},
-		{"uppercase uuid", id, "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", procListEvents},
-		{"duplicate live stream", id, streamA, procListEvents},
-		{"bad method", id, streamB, "/fme.v1.FmeService/Nope"},
-		{"unary method on stream", id, streamB, "/other.v1.Service/ListEvents"},
-	}
-	for _, tc := range bad {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Error(t, env.proxy.StartStream(tc.conn, tc.stream, tc.method, []byte{1}))
-			assert.Empty(t, env.rec.forStream(streamB))
-		})
-	}
-}
-
-func TestStreamIDCanBeReusedAfterEnd(t *testing.T) {
-	env, id := newTestEnv(t, "")
-	require.NoError(t, env.proxy.StartStream(id, streamA, procListEvents, []byte{1}))
-	env.rec.waitTerminal(streamA)
-
-	// The goroutine that emitted "end" removes the stream shortly after; retry until it does.
-	var err error
-	for range 1000 {
-		if err = env.proxy.StartStream(id, streamA, procListEvents, []byte{1}); err == nil {
-			break
-		}
-	}
-	require.NoError(t, err)
 }
 
 func TestConcurrentCallsAndStreams(t *testing.T) {
 	env, id := newTestEnv(t, "")
-	ids := []string{streamA, streamB, streamC}
 	var wg sync.WaitGroup
-	for _, s := range ids {
+	for range 3 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			assert.NoError(t, env.proxy.StartStream(id, s, procListEvents, []byte{20}))
-			events := env.rec.waitTerminal(s)
-			assert.Len(t, events, 21)
+			c, done := env.open(t, id, procListEvents, []byte{20})
+			assert.Len(t, c.frames(done), 21)
 		}()
 	}
 	for range 10 {
@@ -614,14 +634,25 @@ func TestConcurrentCallsAndStreams(t *testing.T) {
 	wg.Wait()
 }
 
-func TestStreamEventJSONShape(t *testing.T) {
-	b, err := json.Marshal(StreamEvent{Seq: 2, Kind: streamKindMessage, Data: []byte("hi")})
+func TestStreamJSONShapes(t *testing.T) {
+	b, err := json.Marshal(StreamFrame{Kind: streamKindMessage, Data: []byte("hi")})
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"seq":2,"kind":"message","data":"aGk="}`, string(b))
+	assert.JSONEq(t, `{"kind":"message","data":"aGk="}`, string(b))
 
-	b, err = json.Marshal(StreamEvent{Seq: 3, Kind: streamKindError, Code: "unavailable", Message: "gone"})
+	b, err = json.Marshal(StreamFrame{Kind: streamKindError, Code: "unavailable", Message: "gone"})
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"seq":3,"kind":"error","code":"unavailable","message":"gone"}`, string(b))
+	assert.JSONEq(t, `{"kind":"error","code":"unavailable","message":"gone"}`, string(b))
+
+	var req StreamRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"connectionID":"c1","method":"/m","request":"aGk="}`), &req))
+	assert.Equal(t, StreamRequest{ConnectionID: "c1", Method: "/m", Request: []byte("hi")}, req)
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	require.NoError(t, err)
+	return b
 }
 
 func TestFmeServiceProceduresMatchProto(t *testing.T) {

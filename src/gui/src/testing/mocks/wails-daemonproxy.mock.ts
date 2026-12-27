@@ -25,11 +25,3 @@ export const Call = (...args: unknown[]) => {
     record('Call', args);
     return Promise.resolve(responses.call);
 };
-export const StartStream = (...args: unknown[]) => {
-    record('StartStream', args);
-    return Promise.resolve();
-};
-export const CancelStream = (...args: unknown[]) => {
-    record('CancelStream', args);
-    return Promise.resolve();
-};

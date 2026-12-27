@@ -60,6 +60,33 @@ export const Create = {
     ByteSlice: (__source: unknown) => (__source ?? ''),
 };
 
+/** A JSONStream stand-in. Specs read openedStreams to see which streams were opened and drive them. */
+export class FakeJSONSocket {
+    onopen: ((ev: Event) => void) | null = null;
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    onclose: ((ev: CloseEvent) => void) | null = null;
+    readonly sent: unknown[] = [];
+    closed = false;
+
+    constructor(readonly name: string) {}
+
+    send(value: unknown): void {
+        this.sent.push(value);
+    }
+
+    close(): void {
+        this.closed = true;
+    }
+}
+
+export const openedStreams: FakeJSONSocket[] = [];
+
+export function JSONStream(name: string): FakeJSONSocket {
+    const socket = new FakeJSONSocket(name);
+    openedStreams.push(socket);
+    return socket;
+}
+
 export function setTransport() {
     /* empty */
 }
