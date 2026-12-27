@@ -24,8 +24,7 @@ import {
     Task as JobTask,
     UploadPrefixResponse,
 } from '@classes/grpc';
-import { CallbackClient, Code, ConnectError, createCallbackClient, Interceptor } from '@connectrpc/connect';
-import { createGrpcWebTransport } from '@connectrpc/connect-web';
+import { CallbackClient, Code, ConnectError, createCallbackClient } from '@connectrpc/connect';
 import { GetConfigurationRequestSchema, GRPCFmeConfig, SetConfigurationResponse } from '@gen/es/fme/v1/config_pb';
 import { EventType } from '@gen/es/fme/v1/events_pb';
 import { FmeService, ListEventsRequestSchema, ListEventsResponse } from '@gen/es/fme/v1/fme_service_pb';
@@ -70,8 +69,9 @@ import { Bookmark } from '../bookmarks/bookmarks.classes';
 import { BookmarksService } from '../bookmarks/bookmarks.service';
 import { PanelLevel } from '../notifications/notifications.constants';
 import { NotificationsService } from '../notifications/notifications.service';
-import { authKey, backoffconnectionFactors, initialConnectionGracePeriod } from './fme-client.constants';
+import { backoffconnectionFactors, initialConnectionGracePeriod } from './fme-client.constants';
 import { WailsService } from '@services/wails/wails.service';
+import { WailsTransport } from '@services/fme-client/wails-transport';
 import {
     AlertEvent,
     MessageEvent as FmeMessageEvent,
@@ -138,6 +138,7 @@ export class FmeClientService {
     private readonly metadata$ = new BehaviorSubject<MetadataEvent>(new MetadataEvent());
     private currentBookmark: Bookmark | null = null;
     private connectClient: CallbackClient<typeof FmeService> | null = null;
+    private transport: WailsTransport | null = null;
     private eventStreamCancel: (() => void | null) | null = null;
     private currentConnectAttemptID = '';
     private connectionAttempts = 0;
@@ -997,6 +998,12 @@ export class FmeClientService {
      * icon and file browsers update to a disconnected state now instead of spinning
      * forever against a dead daemon.
      */
+    private closeTransport() {
+        const transport = this.transport;
+        this.transport = null;
+        transport?.close().catch((e: unknown) => console.debug(`Failed to close transport: ${e}`));
+    }
+
     private forceDisconnect() {
         this.currentConnectAttemptID = '';
         if (this.eventStreamCancel) {
@@ -1004,6 +1011,7 @@ export class FmeClientService {
             this.eventStreamCancel = null;
         }
         this.connectClient = null;
+        this.closeTransport();
         if (this.connectedState !== ConnectionState.DISCONNECTED) {
             this.store.dispatch(ProgressActions.disconnect());
         }
@@ -1153,6 +1161,7 @@ export class FmeClientService {
                 this.eventStreamCancel = null;
                 this.connectClient = null;
             }
+            this.closeTransport();
             if (this.connectedState != ConnectionState.CONNECTING) {
                 // start process to connect
                 this.store.dispatch(tryConnect());
@@ -1166,12 +1175,16 @@ export class FmeClientService {
             return;
         }
 
-        const transport = createGrpcWebTransport({
-            baseUrl: currentBookmark.address,
-            interceptors: [createAuthInterceptor(currentBookmark.pre_shared_key)],
+        // Calls go through the Go DaemonProxy, which owns the connection to the daemon. Drop the previous
+        // connection first so a reconnect does not leave one open in the proxy.
+        this.closeTransport();
+        this.transport = new WailsTransport(this.wails.daemonProxy, {
+            bookmarkID: currentBookmark.name,
+            address: currentBookmark.address,
+            psk: currentBookmark.pre_shared_key,
         });
 
-        this.connectClient = createCallbackClient(FmeService, transport);
+        this.connectClient = createCallbackClient(FmeService, this.transport);
         this.eventStreamCancel = this.connectClient.listEvents(
             create(ListEventsRequestSchema),
             (event) => {
@@ -1484,9 +1497,3 @@ export class FmeClientService {
     // endregion
 }
 
-function createAuthInterceptor(psk: string): Interceptor {
-    return (next) => async (req) => {
-        req.header.set(authKey, psk);
-        return await next(req);
-    };
-}

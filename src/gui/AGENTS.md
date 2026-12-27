@@ -2,7 +2,8 @@
 
 Angular app that runs inside the Wails desktop app, or in a browser during
 development and the browser e2e suite. It talks to a daemon over ConnectRPC
-(gRPC-Web transport) and reaches native features through the Wails bindings.
+through the Go `DaemonProxy` bound service (`WailsTransport`) and reaches native features through
+the Wails bindings.
 For layout, see `.agents/architecture.md`; for generated code,
 `.agents/codegen.md`.
 
@@ -34,8 +35,12 @@ For layout, see `.agents/architecture.md`; for generated code,
   `*ngIf` or `*ngFor`.
 - **Talking to the daemon:** go through `services/fme-client/`. Shared app
   state lives in the NgRx store, not in component fields.
-- **Native features:** go through `services/wails/` only. Code must also work
-  in a plain browser, where the Wails runtime is absent.
+- **Native features:** go through `services/wails/` only. The GUI needs the Wails
+  runtime, which the desktop webview and the Wails `server` build (used by the
+  browser e2e suite) provide. In a plain browser the GUI cannot reach a daemon.
+- **Daemon calls:** the webview never calls the daemon. `WailsTransport` sends
+  every call through the `DaemonProxy` bindings and receives streams as Wails
+  events; `FmeClientService` stays the only user of it.
 - **Imports:** use the path aliases in `tsconfig.json` (`@app/`, `@services/`,
   `@state/`, `@classes/`, `@containers/`, `@primitives/`, `@modals/`, `@gen/`,
   `@wailsApp/`). Do not use `@connect/` or `@fme/`; they point at folders that

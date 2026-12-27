@@ -40,6 +40,9 @@
             "@wailsApp/fmeapp": [
                 "src/gen/wails/github.com/awslabs/filemoverexpress/gui/fmeapp.ts"
             ],
+            "@wailsApp/daemonproxy": [
+                "src/gen/wails/github.com/awslabs/filemoverexpress/gui/daemonproxy.ts"
+            ],
             "@wailsApp/models": [
                 "src/gen/wails/github.com/awslabs/filemoverexpress/gui/models.ts"
             ],

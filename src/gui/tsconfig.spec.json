@@ -54,6 +54,9 @@
             ],
             "@wailsApp/fmeapp": [
                 "src/testing/mocks/wails-fmeapp.mock.ts"
+            ],
+            "@wailsApp/daemonproxy": [
+                "src/testing/mocks/wails-daemonproxy.mock.ts"
             ]
         }
     },

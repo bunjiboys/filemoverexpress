@@ -36,6 +36,7 @@ func main() {
 		Description: "File Mover Express",
 		Services: []application.Service{
 			application.NewService(fmeApp),
+			application.NewService(NewDaemonProxy()),
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),

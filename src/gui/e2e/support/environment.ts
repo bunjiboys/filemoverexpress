@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-/** Port of the desktop app's web build. Must match E2E_GUI_PORT seen by the backend. */
+/** Port of the desktop app's web build. */
 export const GUI_PORT = Number(process.env['E2E_GUI_PORT'] ?? 8080);
 
 /** Where global-setup records the running backend for the tests and for teardown. */

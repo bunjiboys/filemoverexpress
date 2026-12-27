@@ -31,7 +31,9 @@ Main capabilities:
 
 The daemon is the only component that transfers data. The GUI, the MCP server,
 and CLI scripts are clients of its API. The daemon accepts browser requests only
-from origins listed in `apiServer.allowedOrigins` in its configuration.
+from origins listed in `apiServer.allowedOrigins` in its configuration, plus the built-in
+Wails origins. The GUI does not call the daemon from the webview: the Wails process does,
+through the `DaemonProxy` bound service.
 
 ## Repository map
 

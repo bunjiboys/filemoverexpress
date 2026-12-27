@@ -44,7 +44,6 @@ export default async function globalSetup(): Promise<void> {
         {
             E2E_SERVE: '1',
             E2E_WORKDIR: workDir,
-            E2E_GUI_PORT: String(GUI_PORT),
         },
         // The test binary builds the daemon from the module it lives in.
         resolve(__dirname, '..', '..', '..', 'cli', 'e2e'));

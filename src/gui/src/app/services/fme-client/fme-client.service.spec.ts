@@ -13,7 +13,7 @@ import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 // FmeClientService builds its client with createCallbackClient(FmeService,
 // transport) inside its private connect(), which is triggered when the
 // BookmarksService.current observable emits during init(). We intercept the
-// two connect modules so no real transport is created and so we get a single
+// connect module so no real network client is created and so we get a single
 // shared fake callback client whose per-method behaviour each test controls.
 //
 // `mockCallbackClient` is a Proxy: every property access returns a vi.fn().
@@ -52,10 +52,6 @@ const {rpcFns, mockCallbackClient} = vi.hoisted(() => {
     return {rpcFns: fns, mockCallbackClient: client};
 });
 
-vi.mock('@connectrpc/connect-web', () => ({
-    createGrpcWebTransport: vi.fn(() => ({__mockTransport: true})),
-}));
-
 vi.mock('@connectrpc/connect', () => {
     // Synchronous factory (no await): an async factory makes esbuild emit an
     // __async helper that is not in scope once the call is hoisted. The service
@@ -77,12 +73,14 @@ vi.mock('@connectrpc/connect', () => {
     };
 });
 
+import { NgZone } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { MatSnackBar } from '@angular/material/snack-bar';
 import { Overlay } from '@angular/cdk/overlay';
 import { firstValueFrom } from 'rxjs';
 import { toArray } from 'rxjs/operators';
 import { FmeClientService } from './fme-client.service';
+import { WailsTransport } from '@services/fme-client/wails-transport';
 import { NotificationsService } from '../notifications/notifications.service';
 import { BookmarksService } from '../bookmarks/bookmarks.service';
 import { WailsService } from '@services/wails/wails.service';
@@ -168,6 +166,7 @@ describe('FmeClientService', function () {
         };
         const wailsStub: Partial<WailsService> = {
             startDaemon: vi.fn(),
+            daemonProxy: {} as WailsService['daemonProxy'],
             fatalShutdown: vi.fn(() => new BehaviorSubject(undefined).asObservable()),
         };
 
@@ -249,6 +248,55 @@ describe('FmeClientService', function () {
             (bookmarks.isDefaultLocalDaemon as ReturnType<typeof vi.fn>).mockReturnValue(true);
             service.init();
             expect(wails.startDaemon).toHaveBeenCalled();
+        });
+
+        it('routes calls through a WailsTransport aimed at the bookmark', () => {
+            service.init();
+            const transport = service['transport'] as unknown as { port: unknown; target: unknown };
+            expect(transport).toBeInstanceOf(WailsTransport);
+            expect(transport.port).toBe(wails.daemonProxy);
+            expect(transport.target).toEqual({
+                bookmarkID: testBookmark.name,
+                address: testBookmark.address,
+                psk: testBookmark.pre_shared_key,
+            });
+        });
+
+        it('closes the previous transport when switching bookmarks', () => {
+            const close = vi.spyOn(WailsTransport.prototype, 'close').mockResolvedValue();
+            service.init();
+            const first = service['transport'];
+            currentBookmark$.next(new Bookmark({
+                encryption: false,
+                host: 'localhost',
+                name: 'Other',
+                port: 1234,
+                pre_shared_key: 'other-key',
+                favoritePaths: [],
+                onConnectStartingPath: null,
+            }));
+            expect(service['transport']).not.toBe(first);
+            expect(close).toHaveBeenCalledTimes(1);
+            expect(close.mock.contexts[0]).toBe(first);
+        });
+
+        it('closes the transport when the connection is cancelled', () => {
+            const close = vi.spyOn(WailsTransport.prototype, 'close').mockResolvedValue();
+            service.init();
+            const active = service['transport'];
+            service.cancelConnection();
+            expect(close).toHaveBeenCalledTimes(1);
+            expect(close.mock.contexts[0]).toBe(active);
+            expect(service['transport']).toBeNull();
+        });
+        it('delivers stream events inside the Angular zone', () => {
+            const zone = TestBed.inject(NgZone);
+            const run = vi.spyOn(zone, 'run');
+            service.init();
+            const onMessage = rpc('listEvents').mock.calls[0][1] as (event: unknown) => void;
+            run.mockClear();
+            onMessage({eventType: 0});
+            expect(run).toHaveBeenCalled();
         });
     });
 

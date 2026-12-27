@@ -57,6 +57,7 @@ export type CancellablePromise<T> = Promise<T>;
 export const Create = {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     Array: (__fn: any) => (__arr: any[]) => __arr?.map(__fn) ?? [],
+    ByteSlice: (__source: unknown) => (__source ?? ''),
 };
 
 export function setTransport() {
