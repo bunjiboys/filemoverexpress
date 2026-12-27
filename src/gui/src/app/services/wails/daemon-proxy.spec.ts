@@ -1,24 +1,24 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Events } from '@wailsio/runtime';
-import { Call, CancelStream, CloseConnection, OpenConnection, StartStream } from '@wailsApp/daemonproxy';
+import { calls, responses } from '../../../testing/mocks/wails-daemonproxy.mock';
 import { STREAM_EVENT_PREFIX, StreamEventPayload, wailsDaemonProxy } from './daemon-proxy';
 
 describe('wailsDaemonProxy', () => {
-    afterEach(() => {
-        vi.clearAllMocks();
+    beforeEach(() => {
+        calls.length = 0;
     });
 
     it('opens a connection with the Go field names', async () => {
-        vi.mocked(OpenConnection).mockResolvedValueOnce('conn-1');
+        responses.openConnection = 'conn-1';
 
         const id = await wailsDaemonProxy.openConnection({bookmarkID: 'b', address: 'http://h:1', psk: 'k'});
 
         expect(id).toBe('conn-1');
-        expect(OpenConnection).toHaveBeenCalledWith(expect.objectContaining({BookmarkID: 'b', Address: 'http://h:1', PSK: 'k'}));
+        expect(calls).toEqual([{name: 'OpenConnection', args: [expect.objectContaining({BookmarkID: 'b', Address: 'http://h:1', PSK: 'k'})]}]);
     });
 
     it('forwards calls and streams to the bindings', async () => {
-        vi.mocked(Call).mockResolvedValueOnce({Response: 'cmVz', Code: '', Message: ''});
+        responses.call = {Response: 'cmVz', Code: '', Message: ''};
 
         const result = await wailsDaemonProxy.call('conn-1', '/fme.v1.FmeService/Shutdown', 'cmVx', 5);
         await wailsDaemonProxy.startStream('conn-1', 'stream-1', '/fme.v1.FmeService/ListEvents', 'cmVx');
@@ -26,10 +26,18 @@ describe('wailsDaemonProxy', () => {
         await wailsDaemonProxy.closeConnection('conn-1');
 
         expect(result.Response).toBe('cmVz');
-        expect(Call).toHaveBeenCalledWith('conn-1', '/fme.v1.FmeService/Shutdown', 'cmVx', 5);
-        expect(StartStream).toHaveBeenCalledWith('conn-1', 'stream-1', '/fme.v1.FmeService/ListEvents', 'cmVx');
-        expect(CancelStream).toHaveBeenCalledWith('stream-1');
-        expect(CloseConnection).toHaveBeenCalledWith('conn-1');
+        expect(calls).toEqual([
+            {name: 'Call', args: ['conn-1',
+                '/fme.v1.FmeService/Shutdown',
+                'cmVx',
+                5]},
+            {name: 'StartStream', args: ['conn-1',
+                'stream-1',
+                '/fme.v1.FmeService/ListEvents',
+                'cmVx']},
+            {name: 'CancelStream', args: ['stream-1']},
+            {name: 'CloseConnection', args: ['conn-1']},
+        ]);
     });
 
     it('listens on the stream event name and hands over the payload', () => {

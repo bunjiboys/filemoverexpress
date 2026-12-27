@@ -238,10 +238,13 @@ function encode<I extends DescMessage>(schema: I, input: MessageInitShape<I>): s
 }
 
 async function firstOf<T>(input: AsyncIterable<T>): Promise<T> {
-    for await (const item of input) {
-        return item;
+    // Read one item with next(). Leaving a `for await` loop early awaits the iterator's return(),
+    // which never settled for connect-es's request iterable in the production build.
+    const first = await input[Symbol.asyncIterator]().next();
+    if (first.done) {
+        throw new ConnectError('server streaming call needs one request message', Code.InvalidArgument);
     }
-    throw new ConnectError('server streaming call needs one request message', Code.InvalidArgument);
+    return first.value;
 }
 
 function throwIfAborted(signal: AbortSignal | undefined): void {

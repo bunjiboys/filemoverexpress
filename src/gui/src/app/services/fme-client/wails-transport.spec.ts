@@ -3,6 +3,7 @@ import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import type { DescMethodStreaming } from '@bufbuild/protobuf';
 import { base64Decode, base64Encode } from '@bufbuild/protobuf/wire';
 import { Code, ConnectError } from '@connectrpc/connect';
+import { createAsyncIterable } from '@connectrpc/connect/protocol';
 import { EventType } from '@gen/es/fme/v1/events_pb';
 import { FmeService, ListEventsRequestSchema, ListEventsResponseSchema } from '@gen/es/fme/v1/fme_service_pb';
 import { ShutdownRequestSchema, ShutdownResponseSchema, ShutdownResult } from '@gen/es/fme/v1/shared_pb';
@@ -155,6 +156,29 @@ describe('WailsTransport', () => {
 
     describe('server streaming', () => {
         const request = () => once(create(ListEventsRequestSchema));
+
+        it('reads the request from connect-es own request iterable', async () => {
+            // Clients wrap the request in connect-es's async iterable. The transport reads one item
+            // with next() and does not wait on the iterable's return(), which hung in the
+            // production build.
+            const res = await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined,
+                createAsyncIterable([create(ListEventsRequestSchema, {count: 3})]));
+            const collected = collect(res.message);
+
+            port.emit({seq: 1, kind: 'end'});
+
+            expect(await collected).toEqual([]);
+            const sent = port.startStream.mock.calls[0][3];
+            expect(fromBinary(ListEventsRequestSchema, base64Decode(sent)).count).toBe(3);
+        });
+
+        it('rejects a stream call without a request message', async () => {
+            const error = await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined,
+                createAsyncIterable([])).catch((e: unknown) => e);
+
+            expect((error as ConnectError).code).toBe(Code.InvalidArgument);
+            expect(port.startStream).not.toHaveBeenCalled();
+        });
 
         it('registers its listener before it starts the stream', async () => {
             await transport.stream(FmeService.method.listEvents, undefined, undefined, undefined, request());
