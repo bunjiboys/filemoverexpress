@@ -13,6 +13,7 @@ same ConnectRPC API as every other client.
 | `main.go` | Creates the Wails application and window, embeds the GUI build, and wires window events |
 | `app.go` | `FMEApp`, the service Wails binds to the GUI: dialogs, opening files, window close and quit handling |
 | `daemon.go`, `daemon_unix.go`, `daemon_windows.go` | Finds, starts, and checks the daemon process |
+| `daemonproxy.go`, `daemonproxy_wails.go`, `daemonproxy_procedures.go` | `DaemonProxy`, the service Wails binds for all GUI-to-daemon calls: it owns the connections, forwards `fme.v1.FmeService` calls as raw protobuf bytes, and serves server streams over the `fme-daemon-stream` Wails stream (one stream per call) |
 | `export.go` | Builds the XLSX, CSV, and JSON job reports |
 | `firstlaunch.go` | Detects the first launch with a marker file |
 | `guiconfig.go`, `windowstate.go` | Saves GUI preferences and the window size and position to `gui.json` |

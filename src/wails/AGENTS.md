@@ -6,8 +6,8 @@ does, see `README.md`; for the overall layout, `.agents/architecture.md`.
 
 ## Conventions
 
-- **Bound service:** exported methods of `FMEApp` (`app.go` and its siblings)
-  become TypeScript bindings. After adding, renaming, or changing one, run
+- **Bound services:** exported methods of `FMEApp` (`app.go` and its siblings) and of
+  `DaemonProxy` (`daemonproxy*.go`) become TypeScript bindings. After adding, renaming, or changing one, run
   `task generate` and update the callers in `src/gui/src/app/services/wails/`
   (`.agents/codegen.md`).
 - **Platform code:** split by file suffix (`_darwin.go`, `_windows.go`,

@@ -10,6 +10,7 @@ export default defineConfig({
                 replacement: path.resolve(import.meta.dirname, 'src/testing/mocks/wailsio-runtime.mock.ts'),
             },
             {find: '@wailsApp/fmeapp', replacement: path.resolve(import.meta.dirname, 'src/testing/mocks/wails-fmeapp.mock.ts')},
+            {find: '@wailsApp/daemonproxy', replacement: path.resolve(import.meta.dirname, 'src/testing/mocks/wails-daemonproxy.mock.ts')},
             {
                 find: '@wailsApp/models',
                 replacement: path.resolve(import.meta.dirname, 'src/gen/wails/github.com/awslabs/filemoverexpress/gui/models.ts'),

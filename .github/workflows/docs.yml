@@ -1,4 +1,8 @@
 # Build the Docusaurus documentation site and deploy it to GitHub Pages.
+#
+# The site is built on every run, so a fork or a branch still catches a broken build. It is
+# published only from main of awslabs/filemoverexpress: forks have no Pages site or deployment
+# environment set up for it.
 name: Deploy docs site to Pages
 
 on:
@@ -40,14 +44,17 @@ jobs:
       - name: Build
         run: npm run build
       - name: Setup Pages
+        if: github.repository == 'awslabs/filemoverexpress' && github.ref == 'refs/heads/main'
         uses: actions/configure-pages@v5
       - name: Upload artifact
+        if: github.repository == 'awslabs/filemoverexpress' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v3
         with:
           path: .website/build
 
   deploy:
     needs: build
+    if: github.repository == 'awslabs/filemoverexpress' && github.ref == 'refs/heads/main'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

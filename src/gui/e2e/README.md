@@ -32,8 +32,9 @@ in `e2e/test-results` (with `task e2e:docker`, in `e2e/out`). Open a trace with
 `support/global-setup.ts` starts the backend and waits for its `E2E_READY` line, then starts the
 desktop app with the backend's `HOME`. The app finds the running daemon through the pid file in
 `HOME/.filemoverexpress` and does not start its own; a `.first-launch-complete` marker there skips
-the welcome dialog. The daemon's `apiServer.allowedOrigins` contains the app's address, which the
-daemon requires for browser requests. `support/global-teardown.ts` stops both.
+the welcome dialog. The page does not call the daemon itself: the app's Go process (`DaemonProxy`) connects to it
+and sends an origin the daemon always accepts, so the daemon needs no `apiServer.allowedOrigins`
+entry. `support/global-teardown.ts` stops both.
 
 | Variable | Effect |
 |---|---|

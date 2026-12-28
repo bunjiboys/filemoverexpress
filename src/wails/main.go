@@ -30,12 +30,14 @@ type (
 
 func main() {
 	fmeApp := NewFMEApp(version)
+	daemonProxy := NewDaemonProxy()
 
 	app := application.New(application.Options{
 		Name:        ProductName,
 		Description: "File Mover Express",
 		Services: []application.Service{
 			application.NewService(fmeApp),
+			application.NewService(daemonProxy),
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),
@@ -45,6 +47,8 @@ func main() {
 		},
 		ShouldQuit: fmeApp.ShouldQuit,
 	})
+
+	registerDaemonStream(app, daemonProxy)
 
 	//app.Menu.Set(createMenu(app))
 

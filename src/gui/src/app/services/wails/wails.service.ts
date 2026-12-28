@@ -18,11 +18,14 @@ import {
 import { ExportJobList } from '@wailsApp/models';
 import { EMPTY, from, Observable } from 'rxjs';
 import { Application, Clipboard, Events } from '@wailsio/runtime';
+import { DaemonProxyPort, wailsDaemonProxy } from './daemon-proxy';
 
 @Injectable({
     providedIn: 'root',
 })
 export class WailsService {
+    /** The Go DaemonProxy, which owns every connection to a daemon; see WailsTransport. */
+    readonly daemonProxy: DaemonProxyPort = wailsDaemonProxy;
 
     // region IPC Handlers
 
